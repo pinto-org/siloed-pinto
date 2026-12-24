@@ -38,7 +38,7 @@ contract SiloedPintoDeploymentTest is TestHelpers {
         assertFalse(adminAddress == address(0));
 
         // Verify initial values are as expected
-        assertEq(sPinto.version(), "1.0.1");
+        assertEq(sPinto.version(), "1.1.0");
 
         // configuration
         uint256 maxTriggerPrice = 1.01e6;

@@ -16,9 +16,11 @@ import {IPintoProtocol, From, To} from "src/interfaces/IPintoProtocol.sol";
  */
 
 /// @custom:oz-upgrades-from SiloedPinto
+/// @custom:oz-upgrades-unsafe-allow external-library-linking
 contract SiloedPintoV2 is SiloedPinto {
     uint256 x;
 
+    /// @custom:oz-upgrades-unsafe-allow missing-initializer-call
     function initialize(uint256 _x) public reinitializer(2) {
         x = _x;
     }

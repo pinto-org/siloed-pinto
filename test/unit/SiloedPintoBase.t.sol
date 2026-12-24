@@ -179,6 +179,44 @@ contract SiloedPintoBaseTest is TestHelpers {
         checkVestingInIntervals(initialAssets, earnedPinto, 10, false);
     }
 
+    /**
+     * @notice Tests that new holders pay for earned Pinto that are not planted or not vested yet,
+     * and that they get exactly what the preview functions return although the deposit plants.
+     */
+    function test_enteringPaysForEarnedPinto() public useActor(0) {
+        vm.selectFork(positiveDeltaPFork);
+        _setUp();
+        uint256 initialAssets = 100_000e6;
+        sPinto.deposit(initialAssets, address(this));
+        proceedAndGm();
+        proceedAndGm();
+        proceedAndGm();
+        uint256 earnedPinto = pintoProtocol.balanceOfEarnedBeans(address(sPinto));
+        assertGt(earnedPinto, sPinto.minSize(), "nothing to plant");
+
+        // Before planting.
+        uint256 id = vm.snapshotState();
+        uint256 assets = sPinto.previewMint(1_000e18);
+        vm.prank(user);
+        assertEq(sPinto.mint(1_000e18, user), assets, "mint");
+        vm.revertToState(id);
+        uint256 shares = sPinto.previewDeposit(initialAssets * 10);
+        vm.prank(user);
+        assertEq(sPinto.deposit(initialAssets * 10, user), shares, "deposit");
+        assertGe(sPinto.unvestedAssets(), earnedPinto, "not planted");
+        skipVesting();
+        assertApproxEqAbs(sPinto.previewRedeem(shares), initialAssets * 10, 10, "took yield");
+
+        // After planting.
+        vm.revertToState(id);
+        sPinto.claim();
+        shares = sPinto.previewDeposit(initialAssets * 10);
+        vm.prank(user);
+        assertEq(sPinto.deposit(initialAssets * 10, user), shares, "deposit after planting");
+        skipVesting();
+        assertApproxEqAbs(sPinto.previewRedeem(shares), initialAssets * 10, 10, "took yield");
+    }
+
     /////////////////// Revert tests ///////////////////
 
     ////////////////////// ERC4626ExceededMaxRedeem //////////////////////

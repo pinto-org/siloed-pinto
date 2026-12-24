@@ -14,6 +14,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
  * @title SiloedPinto
  * @author Natto, DefaultJuice
  * @dev ERC4626 compliant interest bearing wrapper around Pinto Silo deposits.
+ * @custom:oz-upgrades-unsafe-allow external-library-linking
  */
 contract SiloedPinto is AbstractSiloedPinto {
     using Math for uint256;
@@ -57,14 +58,10 @@ contract SiloedPinto is AbstractSiloedPinto {
      * @param receiver The address to credit the shares (sPinto) to.
      * @return shares The amount of shares (sPinto) minted to the receiver.
      */
-    function deposit(
-        uint256 assets,
-        address receiver
-    ) public override upOrRight nonReentrant returns (uint256 shares) {
+    function deposit(uint256 assets, address receiver) public override returns (uint256 shares) {
         _checkMaxDeposit(receiver, assets);
         shares = previewDeposit(assets);
-        _deposit(assets, shares, receiver, From.EXTERNAL, To.EXTERNAL);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        _enter(assets, shares, receiver, From.EXTERNAL, To.EXTERNAL);
     }
 
     /**
@@ -84,11 +81,10 @@ contract SiloedPinto is AbstractSiloedPinto {
         address receiver,
         From fromMode,
         To toMode
-    ) public upOrRight nonReentrant returns (uint256 shares) {
+    ) public returns (uint256 shares) {
         _checkMaxDeposit(receiver, assets);
         shares = previewDeposit(assets);
-        _deposit(assets, shares, receiver, fromMode, toMode);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        _enter(assets, shares, receiver, fromMode, toMode);
     }
 
     /**
@@ -112,7 +108,7 @@ contract SiloedPinto is AbstractSiloedPinto {
         uint256[] memory amounts,
         address receiver,
         To toMode
-    ) public upOrRight nonReentrant returns (uint256 shares) {
+    ) public returns (uint256 shares) {
         if (stems.length != amounts.length) revert StemsAmountMismatch();
         uint256 assets;
         for (uint256 i = 0; i < stems.length; i++) {
@@ -122,9 +118,7 @@ contract SiloedPinto is AbstractSiloedPinto {
         _checkMaxDeposit(receiver, assets);
         shares = previewDeposit(assets);
         if (shares == 0) revert ZeroShares();
-        PINTO_PROTOCOL.transferDeposits(msg.sender, address(this), PINTO_ADDRESS, stems, amounts);
-        _accountForInboundDeposits(assets, shares, stems, amounts, receiver, toMode);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        _enterFromSilo(assets, shares, stems, amounts, receiver, toMode);
     }
 
     /**
@@ -136,14 +130,10 @@ contract SiloedPinto is AbstractSiloedPinto {
      * @param receiver The address to credit the shares (sPinto) to.
      * @return assets The amount of assets (Pinto) deposited to mint the specified shares.
      */
-    function mint(
-        uint256 shares,
-        address receiver
-    ) public override upOrRight nonReentrant returns (uint256 assets) {
+    function mint(uint256 shares, address receiver) public override returns (uint256 assets) {
         _checkMaxMint(receiver, shares);
         assets = previewMint(shares);
-        _deposit(assets, shares, receiver, From.EXTERNAL, To.EXTERNAL);
-        emit Deposit(msg.sender, receiver, assets, shares);
+        _enter(assets, shares, receiver, From.EXTERNAL, To.EXTERNAL);
     }
 
     /**
@@ -162,10 +152,39 @@ contract SiloedPinto is AbstractSiloedPinto {
         address receiver,
         From fromMode,
         To toMode
-    ) public upOrRight nonReentrant returns (uint256 assets) {
+    ) public returns (uint256 assets) {
         _checkMaxMint(receiver, shares);
         assets = previewMint(shares);
+        _enter(assets, shares, receiver, fromMode, toMode);
+    }
+
+    /**
+     * @dev Claims, then takes in `assets` and mints `shares` for them.
+     * The caller sets the price before the claim. That makes it exactly what the preview functions return, and
+     * it already includes what the claim brings in, as far as the protocol shows it. See {_entryAssets}.
+     */
+    function _enter(
+        uint256 assets,
+        uint256 shares,
+        address receiver,
+        From fromMode,
+        To toMode
+    ) internal upOrRight nonReentrant {
         _deposit(assets, shares, receiver, fromMode, toMode);
+        emit Deposit(msg.sender, receiver, assets, shares);
+    }
+
+    /** @dev Variant of {_enter} that takes in Silo deposits of the sender. */
+    function _enterFromSilo(
+        uint256 assets,
+        uint256 shares,
+        int96[] memory stems,
+        uint256[] memory amounts,
+        address receiver,
+        To toMode
+    ) internal upOrRight nonReentrant {
+        PINTO_PROTOCOL.transferDeposits(msg.sender, address(this), PINTO_ADDRESS, stems, amounts);
+        _accountForInboundDeposits(assets, shares, stems, amounts, receiver, toMode);
         emit Deposit(msg.sender, receiver, assets, shares);
     }
 
@@ -366,14 +385,32 @@ contract SiloedPinto is AbstractSiloedPinto {
 
     ////////////////// PREVIEW FUNCTIONS //////////////////
 
-    /** @dev See {IERC4626-previewDeposit}. */
+    /**
+     * @dev See {IERC4626-previewDeposit}.
+     * Lower than `convertToShares` while the current holders have earned something that they cannot redeem
+     * yet: a new holder also pays for a share of that. See {_entryAssets}.
+     */
     function previewDeposit(uint256 assets) public view override returns (uint256 shares) {
-        return _convertToShares(assets, Math.Rounding.Floor);
+        return
+            assets.mulDiv(
+                totalSupply() + 10 ** _decimalsOffset(),
+                _entryAssets() + 1,
+                Math.Rounding.Floor
+            );
     }
 
-    /** @dev See {IERC4626-previewMint}. */
+    /**
+     * @dev See {IERC4626-previewMint}.
+     * Higher than `convertToAssets` while the current holders have earned something that they cannot redeem
+     * yet: a new holder also pays for a share of that. See {_entryAssets}.
+     */
     function previewMint(uint256 shares) public view override returns (uint256 assets) {
-        return _convertToAssets(shares, Math.Rounding.Ceil);
+        return
+            shares.mulDiv(
+                _entryAssets() + 1,
+                totalSupply() + 10 ** _decimalsOffset(),
+                Math.Rounding.Ceil
+            );
     }
 
     /** @dev See {IERC4626-previewWithdraw}. */
@@ -388,19 +425,32 @@ contract SiloedPinto is AbstractSiloedPinto {
 
     /* -------------------- SETTERS -------------------- */
 
-    /** @dev Sets the USD per Pinto max before triggering a flood swap using 6 decimal precision. */
+    /**
+     * @dev Sets the most USD that a flood swap pays per Pinto using 6 decimal precision.
+     * This is what the swap really pays, including the fee of the Well and the price impact. With 1.02e6 and a
+     * fee of 0.25%, swaps stop when the price in the Well is at about 1.017.
+     * Set it to 0 to stop flood swaps. Deposits and withdrawals keep working. Do not use a very low value
+     * instead: new holders would pay for flood assets as if they could be swapped at that price.
+     */
     function setMaxTriggerPrice(
         uint256 _maxTriggerPrice
     ) external onlyOwner {
         maxTriggerPrice = _maxTriggerPrice;
     }
 
-    /** @dev Sets the max slippage between current and instant (EMA) price using 18 decimal precision. */
+    /**
+     * @dev Sets the max slippage of a flood swap compared to the recent prices using 18 decimal precision.
+     * Must be larger than the swap fee of the Wells, or else no flood assets can be swapped.
+     */
     function setSlippageRatio(uint256 _slippageRatio) external onlyOwner {
         slippageRatio = _slippageRatio;
     }
 
-    /** @dev Sets the ratio of flood asset balance to distribute on each swap using 18 decimal precision. */
+    /**
+     * @dev Sets the ratio of flood asset balance to distribute on each swap using 18 decimal precision.
+     * It applies from the next Flood. With 0, all flood assets are swapped at once, as far as the Well pays
+     * enough for them. To stop flood swaps, set `maxTriggerPrice` to 0.
+     */
     function setFloodTranchRatio(
         uint256 _floodTranchRatio
     ) external onlyOwner {
@@ -437,6 +487,7 @@ contract SiloedPinto is AbstractSiloedPinto {
      * - Recovers tokens accidentally sent to the contract, including Pinto and sPinto.
      * - Recovers flood assets in case of emergency/bug in flood logic
      *   so that they are manually handled by the owner and redeposited.
+     *   Holders who entered after the Flood have paid for a share of them. They lose it until that is done.
      * note: All assets are tracked as underlyingPdv and deposited so the
      * contract should never hold any tokens that are not in Silo deposits or flood assets.
      * @param token The token to be rescued.
@@ -479,6 +530,6 @@ contract SiloedPinto is AbstractSiloedPinto {
      * @notice Returns the version of the contract, used to keep track of upgrades.
      */
     function version() external pure virtual returns (string memory) {
-        return "1.0.1";
+        return "1.1.0";
     }
 }
