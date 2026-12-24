@@ -69,6 +69,7 @@ contract SiloedPintoFloodTest is TestHelpers {
             assertGt(preSwapBalances[i], 0, "flood asset balance should be gt 0");
             // assert that indeed rates are negative and not close enough
         }
+        learnPrices();
 
         // add liquid to all wells to get price above threshold but not call gm to flood
         addInvalidPriceLiquidityToAllWells(actors[0]);
@@ -96,12 +97,13 @@ contract SiloedPintoFloodTest is TestHelpers {
     }
 
     /**
-     * @notice Tests that no swaps occur when price below threshold
-     * but slippage between instant and current rate is too high
+     * @notice Tests that the tranche is swapped right away when Pinto becomes cheaper than it was,
+     * although the ema price has not caught up. The vault only refuses prices that are worse.
      */
-    function test_skipFloodSwapIfPriceValidAndSlippageInvalid() public {
+    function test_FloodSwapIfPintoIsCheaperThanAverage() public {
         // flood a lot, claim and skip vesting
         bigFloodSetupAndClaim();
+        learnPrices();
 
         // store pre flood swap balances
         uint256[] memory preSwapBalances = new uint256[](wells.length);
@@ -123,14 +125,13 @@ contract SiloedPintoFloodTest is TestHelpers {
             );
         }
 
-        // call claim again and assert that no balaces have been swapped
         sPinto.claim();
 
         for (uint256 i = 0; i < floodTokens.length; i++) {
             assertEq(
                 floodTokens[i].balanceOf(address(sPinto)),
-                preSwapBalances[i],
-                "flood asset balance should not change due to invalid prices"
+                preSwapBalances[i] - (preSwapBalances[i] * FLOOD_TRANCH_RATIO) / 1e18,
+                "flood asset balance should decrease by tranche amount"
             );
         }
     }
@@ -154,8 +155,9 @@ contract SiloedPintoFloodTest is TestHelpers {
 
         // make prive invalid for weth, wsol and usdc well (i = 0, 3, 4)
         addInvalidPriceLiquidityToSomeWells(actors[0]);
-        // make time pass so that ema price catches up to current price
+        // make time pass so that the average prices catch up to current price
         vm.warp(block.timestamp + 100000);
+        learnPrices();
 
         // call claim again and assert that balances for weth and usdc wells have not been swapped
         sPinto.claim();
@@ -168,11 +170,7 @@ contract SiloedPintoFloodTest is TestHelpers {
                     "flood asset balance should not change due to invalid price"
                 );
             } else {
-                assertEq(
-                    floodTokens[i].balanceOf(address(sPinto)),
-                    preSwapBalances[i] - trancheAmounts[i],
-                    "flood asset balance should decrease by tranche amount"
-                );
+                checkTrancheSwapped(i, preSwapBalances[i], trancheAmounts[i]);
             }
         }
     }
@@ -200,18 +198,15 @@ contract SiloedPintoFloodTest is TestHelpers {
 
         // add single sided pinto to draw price down below threshold to isolate prices
         addAntiFloodLiquidityToAllWells(actors[0]);
-        // make time pass so that ema price catches up to current price
+        // make time pass so that the average prices catch up to current price
         vm.warp(block.timestamp + 100000);
+        learnPrices();
 
-        // call claim again and assert that no balaces have been swapped
+        // call claim again and assert that the tranches have been swapped
         sPinto.claim();
 
         for (uint256 i = 0; i < floodTokens.length; i++) {
-            assertEq(
-                floodTokens[i].balanceOf(address(sPinto)),
-                preSwapBalances[i] - trancheAmounts[i],
-                "flood asset balance should decrease by tranche amount"
-            );
+            checkTrancheSwapped(i, preSwapBalances[i], trancheAmounts[i]);
         }
 
         // assert that the length of deposits is now 3 from depositing all the pinto in
@@ -225,7 +220,7 @@ contract SiloedPintoFloodTest is TestHelpers {
     /**
      * @notice Tests that the `trancheAmount` of flood assets is swapped when price is valid
      * and prices are close enough in all wells until all flood assets are swapped
-     * note: dust amounts require an extra claim
+     * note: the last tranche includes the dust amounts
      */
     function test_FloodSwapTrancheAmountAllWellsFull() public {
         // flood a lot, claim and skip vesting
@@ -243,13 +238,17 @@ contract SiloedPintoFloodTest is TestHelpers {
 
         // add single sided pinto to draw price down below threshold to isolate deltaPs
         addAntiFloodLiquidityToAllWells(actors[0]);
-        // make time pass so that ema deltab catches up to current deltab
+        // make time pass so that the average prices catch up to current price
         vm.warp(block.timestamp + 100000);
+        learnPrices();
 
-        // tranch ratio is 10% of flood asset balance so we can call claim 10 times + 1 for dust amounts
-        for (uint256 i = 0; i < 11; i++) {
-            // call claim again and assert that no balances have been swapped
+        // tranch ratio is 10% of flood asset balance so it takes 10 claims, and more if a tranche is too
+        // large for a well and is swapped in parts
+        uint256 swaps;
+        for (uint256 i = 0; i < 60 && sPinto.floodAssetsPresent(); i++) {
+            uint256 prePdv = sPinto.underlyingPdv();
             sPinto.claim();
+            if (sPinto.underlyingPdv() > prePdv) swaps++;
             // make time pass so that ema price catches up to current price
             proceedAndGm();
         }
@@ -262,12 +261,14 @@ contract SiloedPintoFloodTest is TestHelpers {
                 "flood asset balance should be 0 after all swaps"
             );
         }
+        assertFalse(sPinto.floodAssetsPresent(), "flood assets should not be present");
 
-        // assert that the length of deposits is now 11
+        // assert that every claim that swapped added a deposit
+        assertGe(swaps, 10, "should take at least 10 claims");
         assertEq(
             sPinto.getDepositsLength(),
-            preSwapDepositLength + 11,
-            "deposit length should increase by 11"
+            preSwapDepositLength + swaps,
+            "deposit length should increase by the number of claims that swapped"
         );
     }
 
@@ -313,12 +314,12 @@ contract SiloedPintoFloodTest is TestHelpers {
     }
 
     /**
-     * @notice Tests that reserves are updated before claiming flood assets,
-     * eliminating the chance of them being stale.
+     * @notice Tests that no swaps occur if the price of Pinto is raised right before claiming.
      */
-    function test_FloodSwapSlippageInvalidIfLiquidityIsModifiedBeforeClaim() public {
+    function test_skipFloodSwapIfLiquidityIsModifiedBeforeClaim() public {
         // flood a lot, claim and skip vesting
         bigFloodSetupAndClaim();
+        learnPrices();
 
         // store pre flood swap balances
         uint256[] memory preBalances = new uint256[](wells.length);
@@ -327,18 +328,12 @@ contract SiloedPintoFloodTest is TestHelpers {
             assertGt(preBalances[i], 0, "flood asset balance should be gt 0");
         }
 
-        // make 6 hours pass (no swaps, updates to the pump occur)
-        skipVesting();
-        skipVesting();
-        skipVesting();
-        // add small flood liquidity to all wells but dont update reserves
-        // so that they are stale. If LibPrice doesn't call sync, then the swaps go through
-        addSmallFloodLiquidityToAllWellsNoSync();
+        // add small flood liquidity to all wells
+        addSmallFloodLiquidityToAllWells(actors[0]);
 
         // claim and try to swap
         sPinto.claim();
 
-        // verify that no swaps occur since we have synced the reserves
         for (uint256 i = 0; i < floodTokens.length; i++) {
             assertEq(
                 floodTokens[i].balanceOf(address(sPinto)),
@@ -349,6 +344,22 @@ contract SiloedPintoFloodTest is TestHelpers {
     }
 
     // //////////////////// Helper functions ////////////////////
+
+    /// @notice Checks that a tranche was swapped, or a part of it if the whole tranche has too much price impact.
+    function checkTrancheSwapped(uint256 i, uint256 preBalance, uint256 tranche) public view {
+        uint256 swapped = preBalance - floodTokens[i].balanceOf(address(sPinto));
+        assertGt(swapped, 0, "flood asset balance should decrease");
+        assertLe(swapped, tranche, "flood asset balance should decrease by at most the tranche amount");
+        assertEq(swapped, tranche >> Math.log2(tranche / swapped), "should be a half, a quarter, ...");
+    }
+
+    /// @notice Uses the vault over two hours, so that the next claim knows the recent prices.
+    function learnPrices() public {
+        for (uint256 i = 0; i < 2; i++) {
+            sPinto.claim();
+            vm.warp(block.timestamp + 1 hours);
+        }
+    }
 
     function bigFloodSetupAndClaim() public {
         // add liquidity to all wells to get a lot of plenty for all

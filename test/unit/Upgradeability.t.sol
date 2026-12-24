@@ -65,7 +65,7 @@ contract SiloedPintoUpgradeabilityTest is Test {
 
         // Verify initial value is as expected
         console.log("Version before upgrade: ", instance.version());
-        assertEq(instance.version(), "1.0.1");
+        assertEq(instance.version(), "1.1.0");
 
         user = makeAddr("user");
     }

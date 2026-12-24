@@ -86,6 +86,7 @@ interface IPintoProtocol {
     ) external;
 
     function getWhitelistedWellLpTokens() external view returns (address[] memory tokens);
+    function getWhitelistStatuses() external view returns (WhitelistStatus[] memory statuses);
     function getNonBeanTokenAndIndexFromWell(address well) external view returns (address, uint256);
 
     function claimAllPlenty(
@@ -108,6 +109,14 @@ interface IPintoProtocol {
             uint256 fromBdv,
             uint256 toBdv
         );
+}
+
+struct WhitelistStatus {
+    address token;
+    bool isWhitelisted;
+    bool isWhitelistedLp;
+    bool isWhitelistedWell;
+    bool isSoppable;
 }
 
 struct ClaimPlentyData {

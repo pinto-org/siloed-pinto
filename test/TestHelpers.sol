@@ -426,7 +426,9 @@ contract TestHelpers is Test {
     function depositAndCheck(
         uint256 assets
     ) internal checkClaim checkWrap(assets, sPinto.previewDeposit(assets)) {
-        uint256 expectedShares = sPinto.convertToShares(assets);
+        uint256 expectedShares = sPinto.previewDeposit(assets);
+        // Less than `convertToShares` if there are Pinto that are not planted or not vested yet.
+        assertLe(expectedShares, sPinto.convertToShares(assets), "depositAndCheck: too cheap");
 
         // Expect deposit event
         vm.expectEmit();
@@ -454,7 +456,7 @@ contract TestHelpers is Test {
     }
 
     function depositAndCheckAdvanced(uint256 assets, From fromMode, To toMode) internal {
-        uint256 expectedShares = sPinto.convertToShares(assets);
+        uint256 expectedShares = sPinto.previewDeposit(assets);
 
         // Expect deposit event
         vm.expectEmit();

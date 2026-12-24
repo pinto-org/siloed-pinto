@@ -8,10 +8,10 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {ReentrancyGuardUpgradeable} from "@openzeppelin/contracts-upgradeable/utils/ReentrancyGuardUpgradeable.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {ERC4626Upgradeable} from "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/ERC4626Upgradeable.sol";
-import {IPintoProtocol, From, To, ConvertKind, ClaimPlentyData} from "src/interfaces/IPintoProtocol.sol";
+import {IPintoProtocol, From, To, ConvertKind, ClaimPlentyData, WhitelistStatus} from "src/interfaces/IPintoProtocol.sol";
 import {IWell} from "src/interfaces/IWell.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
-import {LibPrice} from "src/LibPrice.sol";
+import {LibFloodSwap} from "src/LibFloodSwap.sol";
 
 contract AbstractSiloedPinto is ERC4626Upgradeable, OwnableUpgradeable, ReentrancyGuardUpgradeable {
     using Math for uint256;
@@ -91,7 +91,8 @@ contract AbstractSiloedPinto is ERC4626Upgradeable, OwnableUpgradeable, Reentran
     // Flood Configuration.
     /// @dev USD per Pinto max before triggering a flood swap. 6 decimal precision.
     uint256 public maxTriggerPrice;
-    /// @dev Max slippage between current and instant price. 18 decimal precision.
+    /// @dev Max slippage of a flood swap compared to the recent prices, including the fee of the Well.
+    /// 18 decimal precision.
     uint256 public slippageRatio;
     /// @dev The ratio of flood asset balance to distribute on each swap. 18 decimal precision.
     uint256 public floodTranchRatio;
@@ -108,8 +109,11 @@ contract AbstractSiloedPinto is ERC4626Upgradeable, OwnableUpgradeable, Reentran
     /// @dev The amount of each asset to swap per flood swap.
     mapping(address => uint256) public trancheSizes;
 
+    /// @dev The recent average prices in each Well, used to price flood assets.
+    mapping(address => LibFloodSwap.PriceHistory) public priceHistories;
+
     /// @dev Slot gap reserved for future upgrades.
-    uint256[50] __gap;
+    uint256[49] __gap;
 
     /* ------------- MODIFIERS ------------- */
 
@@ -605,29 +609,53 @@ contract AbstractSiloedPinto is ERC4626Upgradeable, OwnableUpgradeable, Reentran
      * @notice Handles flood assets by swapping them to Pinto and adding them to the deposit list.
      * @dev At any given time, the magnitude of flood assets will only be a fraction of the total assets.
      *
+     * - Records the prices in all wells that the protocol pays flood assets in (see {_floodWells}), so that
+     *   they are known when there are flood assets to swap.
+     *
      * - Claims flood assets if present, returns early if none are present.
      *
-     * - Iterates over all wells and swaps `tranchSize` of the total asset balance at once,
-     *   if the price is below the maximum flood swap trigger price and the prices are within bounds.
+     * - Iterates over all wells and swaps up to `tranchSize` of the total asset balance at once, if the
+     *   well pays enough for them. See {LibFloodSwap-swap}.
      *
      * - Deposits the Pinto received from the swaps and adds them to the deposit list.
+     *
+     * A step that fails for a well leaves its flood assets as they were and is tried again in the next call.
+     * It does not affect the other wells or the action of the user.
      * @return pintoIn The amount of Pinto received from the swaps.
      */
     function _handleFlood() internal returns (uint256 pintoIn) {
-        // Check and claim flood assets.
-        _claimFloodAssets();
+        address[] memory wells = _floodWells();
+        for (uint256 i = 0; i < wells.length; i++) {
+            IWell well = IWell(wells[i]);
+            try LibFloodSwap.recordPrice(priceHistories[wells[i]], well) {} catch {}
+            try LibFloodSwap.claimPlenty(trancheSizes, well, floodTranchRatio) returns (
+                bool claimed
+            ) {
+                if (claimed) floodAssetsPresent = true;
+            } catch {}
+        }
 
         if (!floodAssetsPresent) return 0;
 
         bool floodWellAssetsRemaining;
-
-        address[] memory wells = PINTO_PROTOCOL.getWhitelistedWellLpTokens();
         for (uint256 i = 0; i < wells.length; i++) {
-            (bool wellAssetsRemaining, uint256 pintoReceived) = _floodSwapWell(IWell(wells[i]));
-            // Will be true if any well has assets remaining.
-            floodWellAssetsRemaining = floodWellAssetsRemaining || wellAssetsRemaining;
-            // Accumulate the total Pinto received from all well swaps.
-            pintoIn += pintoReceived;
+            try
+                LibFloodSwap.swap(
+                    priceHistories[wells[i]],
+                    trancheSizes,
+                    IWell(wells[i]),
+                    slippageRatio,
+                    maxTriggerPrice,
+                    minSize
+                )
+            returns (bool wellAssetsRemaining, uint256 pintoReceived) {
+                // Will be true if any well has assets remaining.
+                floodWellAssetsRemaining = floodWellAssetsRemaining || wellAssetsRemaining;
+                // Accumulate the total Pinto received from all well swaps.
+                pintoIn += pintoReceived;
+            } catch {
+                floodWellAssetsRemaining = true;
+            }
         }
         floodAssetsPresent = floodWellAssetsRemaining;
 
@@ -638,62 +666,65 @@ contract AbstractSiloedPinto is ERC4626Upgradeable, OwnableUpgradeable, Reentran
     }
 
     /**
-     * @notice Claim flood assets if present and set the floodAssetsPresent flag.
-     * Flood assets are claimed in the external balance so that they are easily swapped
-     * to Pinto since wells do not support swapping from internal balances.
+     * @notice The assets that the price of new shares is based on.
+     * @dev Unlike `totalAssets`, this includes what the current holders have earned but cannot redeem yet:
+     * Pinto that are not vested or not planted, and flood assets that are not swapped. Otherwise a new holder
+     * would get a part of them for free. Flood assets count from the Flood until their Pinto are vested.
      */
-    function _claimFloodAssets() internal {
-        address[] memory wells = PINTO_PROTOCOL.getWhitelistedWellLpTokens();
-        for (uint256 i = 0; i < wells.length; i++) {
-            uint256 wellPlenty = PINTO_PROTOCOL.balanceOfPlenty(address(this), wells[i]);
-            if (wellPlenty > 0) {
-                PINTO_PROTOCOL.claimPlenty(wells[i], To.EXTERNAL);
-                floodAssetsPresent = true;
+    function _entryAssets() internal view returns (uint256 assets) {
+        // Without shares there are no holders to protect.
+        if (totalSupply() == 0) return totalAssets();
+        assets =
+            underlyingPdv +
+            PINTO_PROTOCOL.balanceOfEarnedBeans(address(this)) +
+            _pendingFloodAssets();
+    }
 
-                // Reset the tranch size for the asset.
-                (address tokenAddr, ) = PINTO_PROTOCOL.getNonBeanTokenAndIndexFromWell(wells[i]);
-                IERC20 token = IERC20(tokenAddr);
-                trancheSizes[tokenAddr] =
-                    (token.balanceOf(address(this)) * floodTranchRatio) /
-                    1e18;
-            }
+    /**
+     * @notice The Wells in which the protocol pays Flood proceeds: those that are whitelisted, and those that
+     * were. A Well that is no longer whitelisted can still owe the vault proceeds of an earlier Flood, which
+     * the vault claims, values and sells as those of the others. The same Wells as in `claimAllPlenty`.
+     */
+    function _floodWells() internal view returns (address[] memory wells) {
+        WhitelistStatus[] memory statuses = PINTO_PROTOCOL.getWhitelistStatuses();
+        wells = new address[](statuses.length);
+        uint256 count;
+        for (uint256 i = 0; i < statuses.length; i++) {
+            if (statuses[i].isSoppable) wells[count++] = statuses[i].token;
+        }
+        assembly {
+            mstore(wells, count)
         }
     }
 
     /**
-     * @notice Handles swapping of flood assets for a single well.
-     * Swaps up to `tranchSize` of the total asset balance at once after ensuring price criteria are met.
-     * @param well The well to handle flood swaps for.
-     * @return wellAssetsRemaining Whether the well has assets remaining after the swap.
-     * @return pintoIn The amount of Pinto received from the swap.
+     * @notice The value in Pinto of the flood assets that are not swapped yet.
      */
-    function _floodSwapWell(
-        IWell well
-    ) internal returns (bool wellAssetsRemaining, uint256 pintoIn) {
-        (address tokenAddr, ) = PINTO_PROTOCOL.getNonBeanTokenAndIndexFromWell(address(well));
-        IERC20 token = IERC20(tokenAddr);
-        uint256 balance = token.balanceOf(address(this));
-
-        // We return false early since there are no more well flood assets remaining.
-        if (balance == 0) return (false, 0);
-
-        // Approve the well to spend the token if needed, covering all future swaps.
-        if (token.allowance(address(this), address(well)) < balance) {
-            token.approve(address(well), type(uint256).max);
+    function _pendingFloodAssets() internal view returns (uint256 assets) {
+        address[] memory wells = _floodWells();
+        for (uint256 i = 0; i < wells.length; i++) {
+            try
+                LibFloodSwap.valueOfProceeds(
+                    priceHistories[wells[i]],
+                    IWell(wells[i]),
+                    floodAssetsPresent,
+                    maxTriggerPrice
+                )
+            returns (uint256 value) {
+                assets += value;
+            } catch {
+                // The Pump cannot be read. The vault still never sells them for less than this.
+                try
+                    LibFloodSwap.leastValueOfProceeds(
+                        IWell(wells[i]),
+                        floodAssetsPresent,
+                        maxTriggerPrice
+                    )
+                returns (uint256 value) {
+                    assets += value;
+                } catch {}
+            }
         }
-
-        // Check price for manipulation.
-        if (
-            !LibPrice._isValidSlippage(well, token, slippageRatio) ||
-            !LibPrice._isValidMaxPrice(well, token, maxTriggerPrice)
-        ) {
-            return (true, 0);
-        }
-
-        uint256 amountToSwap = Math.min(trancheSizes[tokenAddr], balance);
-        pintoIn = well.swapFrom(token, PINTO, amountToSwap, 0, address(this), type(uint256).max);
-
-        wellAssetsRemaining = amountToSwap == balance ? false : true;
     }
 
     /**

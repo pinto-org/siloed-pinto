@@ -11,6 +11,11 @@ fs_permissions = [{ access = "read", path = "./out"}]
 memory_limit = 43554432
 gas_limit = "18446744073709551615"
 evm_version = "Cancun"
+# The compiler settings of the deployed implementation. They do not give its bytecode with the OpenZeppelin
+# version in lib: that needs OpenZeppelin 5.1.0, contracts and contracts-upgradeable. Its src is the one of 0937f0a.
+solc_version = "0.8.26"
+optimizer = true
+optimizer_runs = 200
 
 # Fuzz seed helps invariant fork tests to reuse the cached rpc response when calling on chain functions
 [fuzz]

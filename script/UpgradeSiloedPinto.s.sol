@@ -7,6 +7,14 @@ import "openzeppelin-foundry-upgrades/Upgrades.sol";
 import {SiloedPinto} from "src/SiloedPinto.sol";
 import {SiloedPintoV2} from "test/mocks/SiloedPintoV2.sol";
 
+/**
+ * @title UpgradeSiloedPinto
+ * @notice EXAMPLE, DO NOT USE IT TO UPGRADE THE DEPLOYED VAULT.
+ * @dev It names another proxy (the deployed vault is 0x00b174d66adA7d63789087F50A9b9e0e48446dc1) and installs
+ * the test contract SiloedPintoV2. The PCM multisig owns the ProxyAdmin, so one key cannot upgrade the vault:
+ * 1. Deploy LibFloodSwap, then SiloedPinto linked to it, and verify both.
+ * 2. The multisig calls `upgradeAndCall(proxy, implementation, "")` on the ProxyAdmin, then `claim` on the vault.
+ */
 contract UpgradeSiloedPinto is Script {
     address constant INIT_OWNER = 0x2cf82605402912C6a79078a9BBfcCf061CbfD507;
 
