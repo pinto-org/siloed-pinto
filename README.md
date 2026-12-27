@@ -3,15 +3,25 @@
 
 # Siloed Pinto
 
-Siloed Pinto is a fungible ERC4626 wrapper around an interest bearing asset.
-Specifically, it wraps Pinto and captures Silo-derived yield. It captures a subset of the essential properties of low volatility money without sacrificing the upside of the Silo. The implementation follows industry standard for interest bearing stable coins and LSTs. The Pinto underlying a single sPINTO token will always be greater than or equal to the underlying Pinto in the past. In other words, the sPINTO token
-is an up-only token, when denominated in Pinto.
+sPinto is an ERC-4626 vault that holds Pinto Deposits in the Silo. Its `claim()` operation Mows Grown Stalk, Plants Earned Pinto and processes Flood proceeds. The automated keeper calls `claim()` at most once an hour during Rain or while Flood proceeds remain to be claimed or sold.
 
-## Implementation Overview
-All underlying value is held as Pinto deposits. Depositing/Redeeming adds/removes deposits in a LIFO order. This means that users PDV (Pinto Denominated Value) is protected, but they are not entitled to the stalk increase relative to their initial deposit. Yield is accrued via mowing & planting which is performed through a claim operation that can be called directly or upon every deposit/redeem interaction.
+## Quoting deposits and withdrawals
+
+In version 1.1.0, new depositors pay for a share of value that existing holders have earned but cannot yet redeem. Entry pricing includes unvested Pinto and the vault’s valuation of unsold Flood proceeds, including proceeds from former Wells. Exit pricing uses assets available for redemption.
+
+Use the preview that matches the operation at the same block as the rest of the quote.
+
+| Operation | Input | Preview result |
+| --- | --- | --- |
+| `previewDeposit` | Pinto | sPinto shares received |
+| `previewMint` | sPinto shares | Pinto required |
+| `previewRedeem` | sPinto shares | Pinto received |
+| `previewWithdraw` | Pinto | sPinto shares required |
+
+While value is pending, `convertToShares` can overstate the shares received on deposit and `convertToAssets` can understate the Pinto needed to mint shares. See the [preview functions](src/SiloedPinto.sol) and [entry asset calculation](src/AbstractSiloedPinto.sol).
 
 ## Installation
-Siloed Pinto is build using the [Foundry](https://github.com/foundry-rs/foundry) framewrok. To install foundry run the following command:
+Siloed Pinto uses [Foundry](https://github.com/foundry-rs/foundry). Install it with the following command.
 
 ```bash
 curl -L https://foundry.paradigm.xyz | bash
