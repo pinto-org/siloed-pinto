@@ -7,7 +7,6 @@ on:
 
 env:
   FOUNDRY_PROFILE: ci
-  BASE_RPC: ${{ secrets.BASE_RPC }}
 
 jobs:
   check:
@@ -24,13 +23,38 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
-          version: nightly
+          version: stable
 
       - name: Show Forge version
         run: |
           forge --version
 
+      # All tests fork Base at old blocks. Take the first endpoint that serves them: the repository secret, if there is
+      # a working one, or a public endpoint. A public endpoint gets fewer fuzz runs, to keep the load on it small.
+      - name: Choose a Base endpoint
+        env:
+          SECRET_RPC_URL: ${{ secrets.BASE_RPC }}
+        run: |
+          for url in "$SECRET_RPC_URL" https://gateway.tenderly.co/public/base https://mainnet.base.org; do
+            if [ -n "$url" ] && curl -s -m 20 -H 'content-type: application/json' "$url" \
+              -d '{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x0000000000000000000000000000000000000000","0x15decf6"]}' \
+              | grep -q '"result"'; then
+              echo "BASE_RPC=$url" >> "$GITHUB_ENV"
+              if [ "$url" != "$SECRET_RPC_URL" ]; then
+                echo "Using the public endpoint $url with 256 fuzz runs"
+                echo "FOUNDRY_FUZZ_RUNS=256" >> "$GITHUB_ENV"
+              fi
+              exit 0
+            fi
+          done
+          echo "No Base endpoint answers" >&2
+          exit 1
+
+      # The tests run this package through npx. Install it before, or parallel tests install it at the same time and fail.
+      - name: Install the upgrade checker
+        run: npm install --global --ignore-scripts "@openzeppelin/upgrades-core@^1.37.0"
+
       - name: Run Forge tests
         run: |
-          forge clean && forge test -vv --no-match-contract SiloedPintoUpgradeabilityTest
+          forge clean && forge test -vv --threads 2 --fork-retries 10 --fork-retry-backoff 1000
         id: test
