@@ -50,9 +50,9 @@ jobs:
           echo "No Base endpoint answers" >&2
           exit 1
 
-      # The tests run this package through npx. Fetch it once before, or the parallel tests get in each other's way.
-      - name: Fetch the upgrade checker
-        run: npx --yes @openzeppelin/upgrades-core@^1.37.0 --help > /dev/null
+      # The tests run this package through npx. Install it before, or parallel tests install it at the same time and fail.
+      - name: Install the upgrade checker
+        run: npm install --global --ignore-scripts "@openzeppelin/upgrades-core@^1.37.0"
 
       - name: Run Forge tests
         run: |
